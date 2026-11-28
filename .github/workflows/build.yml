@@ -1,0 +1,126 @@
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # ------------------------------------------------------------------ project
+      - name: 1 - Find the project zip
+        run: |
+          shopt -s nullglob globstar
+          echo "Files in your repo:"; ls -la
+          for z in **/*.zip; do
+            echo "checking: $z"
+            rm -rf /tmp/try && mkdir -p /tmp/try
+            unzip -qo "$z" -d /tmp/try || continue
+            V=$(find /tmp/try -path '*/tools/VERSION' | head -1 || true)
+            if [ -n "$V" ] && grep -q "vf-project 3" "$V"; then
+              ROOT=$(dirname "$(dirname "$V")")
+              rm -rf proj && cp -r "$ROOT" proj
+              echo "USING: $z"
+              exit 0
+            fi
+            echo "  -> old or wrong zip, skipping"
+          done
+          echo "::error::No usable project zip found. Upload vf-project.zip from the chat to this repo."
+          exit 1
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: 2 - Set up Android tools
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "TC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+          echo "BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)" >> "$GITHUB_ENV"
+          mkdir -p out
+
+      # ------------------------------------------------------------------ Value Finder app
+      - name: 3 - Build Value Finder app
+        run: |
+          cd proj
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
+          "$TC/aarch64-linux-android24-clang++" -O2 -std=c++17 -static-libstdc++ native/vf.cpp -o app/src/main/jniLibs/arm64-v8a/libvf.so
+          "$TC/armv7a-linux-androideabi24-clang++" -O2 -std=c++17 -static-libstdc++ native/vf.cpp -o app/src/main/jniLibs/armeabi-v7a/libvf.so
+          gradle assembleDebug --no-daemon -q
+          cp app/build/outputs/apk/debug/app-debug.apk ../out/ValueFinder.apk
+
+      # ------------------------------------------------------------------ patched game
+      - name: 4 - Find your game APK (any release that is not a build-)
+        run: |
+          for t in $(gh release list --repo "$REPO" --limit 100 --json tagName -q '.[].tagName'); do
+            case "$t" in build-*) continue ;; esac
+            if gh release download "$t" --repo "$REPO" --pattern '*.apk' --output game.apk --clobber 2>/dev/null; then
+              echo "GAMETAG=$t" >> "$GITHUB_ENV"
+              echo "Found game in release: $t"; ls -la game.apk
+              exit 0
+            fi
+          done
+          echo "::notice::No game APK in Releases yet - building Value Finder only."
+
+      - name: 5 - Patch the game
+        run: |
+          [ -f game.apk ] || { echo "no game, skipping"; exit 0; }
+          curl -fsSL -o apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar
+
+          ACT=$("$BT/aapt" dump badging game.apk 2>/dev/null | sed -n "s/^launchable-activity: name='\([^']*\)'.*/\1/p" | head -1 || true)
+          [ -n "$ACT" ] || ACT=$("$BT/aapt2" dump badging game.apk 2>/dev/null | sed -n "s/^launchable-activity: name='\([^']*\)'.*/\1/p" | head -1 || true)
+          echo "Launcher activity: $ACT"
+
+          mkdir -p libs/arm64-v8a libs/armeabi-v7a
+          FLAGS="-O2 -std=c++17 -shared -fPIC -DVF_INJECT -static-libstdc++"
+          "$TC/aarch64-linux-android24-clang++" $FLAGS proj/native/vf.cpp -o libs/arm64-v8a/libvfinject.so
+          "$TC/armv7a-linux-androideabi24-clang++" $FLAGS proj/native/vf.cpp -o libs/armeabi-v7a/libvfinject.so
+
+          # try a full decode first; if rebuilding resources fails, redo without touching resources
+          if java -jar apktool.jar d -f game.apk -o game \
+             && python3 proj/tools/patch.py game libs "$ACT" \
+             && java -jar apktool.jar b game -o unsigned.apk; then
+            echo "patched (full mode)"
+          else
+            echo "full mode failed - retrying in safe mode (resources untouched)"
+            rm -rf game unsigned.apk
+            java -jar apktool.jar d -f -r game.apk -o game
+            python3 proj/tools/patch.py game libs "$ACT"
+            java -jar apktool.jar b game -o unsigned.apk
+            echo "patched (safe mode)"
+          fi
+
+          # same signing key every time, stored next to your game APK
+          if ! gh release download "$GAMETAG" --repo "$REPO" --pattern 'vf-key.jks' --clobber 2>/dev/null; then
+            keytool -genkeypair -keystore vf-key.jks -storepass vfpatch -keypass vfpatch \
+              -alias vf -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Value Finder"
+            gh release upload "$GAMETAG" vf-key.jks --repo "$REPO"
+          fi
+
+          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks vf-key.jks --ks-pass pass:vfpatch --key-pass pass:vfpatch \
+            --out out/PatchedGame.apk aligned.apk
+          "$BT/apksigner" verify out/PatchedGame.apk
+          echo "PatchedGame.apk ready"
+
+      # ------------------------------------------------------------------ publish
+      - name: 6 - Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: out/*.apk
